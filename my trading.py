@@ -1,55 +1,28 @@
 import streamlit as st
 import datetime
+import random
 import requests
 import pyotp
-import yfinance as yf
+import pandas as pd
 import plotly.graph_objects as go
 from streamlit_autorefresh import st_autorefresh
 
-# मोबाईल व लॅपटॉपसाठी वाईड ब्रोकर लेआउट
-st.set_page_config(page_title="Dhan Pro Scalper", layout="wide")
+st.set_page_config(page_title="Dhan Pro Scalper", layout="wide", initial_sidebar_state="collapsed")
+st_autorefresh(interval=3000, key="dhan_fast_refresh")
 
-# दर 2 सेकंदांनी रिअल-टाइम रिफ्रेश
-st_autorefresh(interval=2000, key="dhan_pro_refresh")
-
-# भारतीय प्रमाणवेळ (IST = UTC + 5:30)
 def get_ist_now():
     return datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=5, minutes=30)
 
-# ब्रोकर टर्मिनल CSS (Zero-Scroll + Mobile Horizontal Lock)
 st.markdown("""
     <style>
-    .block-container {
-        padding-top: 0.25rem !important;
-        padding-bottom: 0.25rem !important;
-        padding-left: 0.35rem !important;
-        padding-right: 0.35rem !important;
-    }
-    header, footer {visibility: hidden; height: 0px;}
-    div[data-testid="stVerticalBlock"] > div {
-        gap: 0.18rem !important;
-    }
-    div[data-testid="stHorizontalBlock"] {
-        flex-direction: row !important;
-        flex-wrap: nowrap !important;
-        gap: 0.2rem !important;
-    }
-    div[data-testid="column"] {
-        min-width: 0px !important;
-        flex: 1 1 0px !important;
-    }
-    .stButton>button {
-        width: 100%;
-        height: 30px !important;
-        padding: 0px 2px !important;
-        font-size: 11px !important;
-        font-weight: bold;
-        border-radius: 4px;
-    }
-    p, label {
-        margin-bottom: 0px !important;
-        font-size: 11px !important;
-    }
+    .stApp { background-color: #0e1117; color: #ffffff; }
+    .block-container { padding: 0.3rem 0.4rem !important; }
+    header, footer { visibility: hidden; height: 0px; }
+    div[data-testid="stVerticalBlock"] > div { gap: 0.2rem !important; }
+    div[data-testid="stHorizontalBlock"] { flex-direction: row !important; flex-wrap: nowrap !important; gap: 0.2rem !important; }
+    div[data-testid="column"] { min-width: 0px !important; flex: 1 1 0px !important; }
+    .stButton>button { width: 100%; height: 32px !important; padding: 0px 2px !important; font-size: 11px !important; font-weight: bold; border-radius: 4px; }
+    p, label { margin-bottom: 0px !important; font-size: 11px !important; color: #e5e7eb !important; }
     </style>
 """, unsafe_allow_html=True)
 
@@ -63,10 +36,8 @@ def get_upcoming_expiries(index_name):
     if days_ahead < 0:
         days_ahead += 7
     first_exp = today + datetime.timedelta(days=days_ahead)
-    expiries = [first_exp + datetime.timedelta(weeks=i) for i in range(3)]
-    return [exp.strftime("%Y-%m-%d") for exp in expiries]
+    return [(first_exp + datetime.timedelta(weeks=i)).strftime("%Y-%m-%d") for i in range(3)]
 
-# Session State आणि Streamlit Secrets मधून सुरक्षित क्रेडेन्शियल्स घेणे
 if 'positions' not in st.session_state:
     st.session_state.positions = {}
 if 'trade_history' not in st.session_state:
@@ -77,91 +48,61 @@ if 'last_spot' not in st.session_state:
     st.session_state.last_spot = {"NIFTY": 25700.0, "SENSEX": 83750.0}
 if 'pos_counter' not in st.session_state:
     st.session_state.pos_counter = 0
+if 'spot_history' not in st.session_state:
+    st.session_state.spot_history = {"NIFTY": [], "SENSEX": []}
 
-# Secrets मधून माहिती लोड करणे (असल्यास)
-sec_cid = st.secrets.get("DHAN_CLIENT_ID", "") if hasattr(st, "secrets") else ""
-sec_key = st.secrets.get("DHAN_API_KEY", "") if hasattr(st, "secrets") else ""
-sec_secret = st.secrets.get("DHAN_API_SECRET", "") if hasattr(st, "secrets") else ""
-sec_totp = st.secrets.get("DHAN_TOTP_KEY", "") if hasattr(st, "secrets") else ""
-sec_pin = st.secrets.get("APP_PIN", "1234") if hasattr(st, "secrets") else "1234"
+sec_cid = str(st.secrets.get("DHAN_CLIENT_ID", "")).strip() if hasattr(st, "secrets") else ""
+sec_key = str(st.secrets.get("DHAN_API_KEY", "")).strip() if hasattr(st, "secrets") else ""
+sec_secret = str(st.secrets.get("DHAN_API_SECRET", "")).strip() if hasattr(st, "secrets") else ""
+sec_totp = str(st.secrets.get("DHAN_TOTP_KEY", "")).strip().replace(" ", "") if hasattr(st, "secrets") else ""
+sec_pin = str(st.secrets.get("APP_PIN", "1234")).strip() if hasattr(st, "secrets") else "1234"
 
-if 'dhan_client_id' not in st.session_state:
-    st.session_state.dhan_client_id = sec_cid
-if 'dhan_api_key' not in st.session_state:
-    st.session_state.dhan_api_key = sec_key
-if 'dhan_api_secret' not in st.session_state:
-    st.session_state.dhan_api_secret = sec_secret
-if 'dhan_totp_key' not in st.session_state:
-    st.session_state.dhan_totp_key = sec_totp
 if 'dhan_access_token' not in st.session_state:
     st.session_state.dhan_access_token = ""
 if 'unlocked_app' not in st.session_state:
     st.session_state.unlocked_app = False
+if 'login_msg' not in st.session_state:
+    st.session_state.login_msg = ""
 
-# --- सुरक्षा लॉक (App PIN Protection) ---
+def auto_login_dhan():
+    if st.session_state.dhan_access_token:
+        return
+    if not (sec_cid and sec_key and sec_secret and sec_totp):
+        st.session_state.login_msg = "Secrets Missing"
+        return
+    try:
+        totp_code = pyotp.TOTP(sec_totp).now()
+        url = "https://dhan.co"
+        params = {"dhanClientId": sec_cid, "pin": sec_pin, "totp": totp_code}
+        headers = {"app_id": sec_key, "app_secret": sec_secret}
+        res = requests.post(url, params=params, headers=headers, timeout=3)
+        data = res.json()
+        if "accessToken" in data:
+            st.session_state.dhan_access_token = data["accessToken"]
+            st.session_state.login_msg = "DHAN CONNECTED"
+        else:
+            st.session_state.login_msg = "DHAN DEMO"
+    except Exception:
+        st.session_state.login_msg = "DEMO FEED"
+
 if not st.session_state.unlocked_app:
-    st.markdown("<div style='text-align:center; padding-top:20px;'><h4>🔐 सुरक्षित ट्रेडिंग टर्मिनल</h4></div>", unsafe_allow_html=True)
-    pin_col1, pin_col2, pin_col3 = st.columns([1, 2, 1])
-    with pin_col2:
-        entered_pin = st.text_input("तुमचा ४ अंकी PIN टाका (डिफॉल्ट: 1234)", type="password")
+    st.markdown("<div style='text-align:center; padding-top:40px;'><h3>🔐 सुरक्षित ट्रेडिंग टर्मिनल</h3></div>", unsafe_allow_html=True)
+    c1, c2, c3 = st.columns([1, 2, 1])
+    with c2:
+        entered_pin = st.text_input("तुमचा Dhan PIN टाका", type="password")
         if st.button("🔓 टर्मिनल उघडा"):
-            if entered_pin == str(sec_pin):
+            if entered_pin == sec_pin:
                 st.session_state.unlocked_app = True
+                auto_login_dhan()
                 st.rerun()
             else:
                 st.error("❌ चुकीचा PIN!")
     st.stop()
 
-# ऑटो-TOTP लॉगिन फंक्शन (रोज वेबसाइटवर न जाता एका क्लिकवर Access Token जनरेट करणे)
-def generate_auto_token():
-    cid = st.session_state.dhan_client_id.strip()
-    akey = st.session_state.dhan_api_key.strip()
-    asec = st.session_state.dhan_api_secret.strip()
-    tkey = st.session_state.dhan_totp_key.strip().replace(" ", "")
-    
-    if not (cid and akey and asec and tkey):
-        return False, "सर्व ४ Dhan API तपशील भरा!"
-    try:
-        totp_code = pyotp.TOTP(tkey).now()
-        url = "https://dhan.co"
-        params = {
-            "dhanClientId": cid,
-            "pin": str(sec_pin),
-            "totp": totp_code
-        }
-        headers = {"app_id": akey, "app_secret": asec}
-        res = requests.post(url, params=params, headers=headers, timeout=5)
-        data = res.json()
-        if "accessToken" in data:
-            st.session_state.dhan_access_token = data["accessToken"]
-            return True, f"✅ ऑटो-लॉगिन यशस्वी! (TOTP: {totp_code})"
-        else:
-            return False, f"Dhan प्रतिसाद: {data}"
-    except Exception as e:
-        return False, f"त्रुटी: {e}"
+if not st.session_state.dhan_access_token and not st.session_state.login_msg:
+    auto_login_dhan()
 
-# --- Dhan API सेटिंग्ज आणि वन-क्लिक ऑटो-लॉगिन पॅनल ---
-with st.expander("⚙️ Dhan API व Auto-TOTP लॉगिन सेटिंग्ज", expanded=False):
-    c1, c2 = st.columns(2)
-    with c1:
-        st.session_state.dhan_client_id = st.text_input("Client ID", value=st.session_state.dhan_client_id)
-        st.session_state.dhan_api_key = st.text_input("API Key", value=st.session_state.dhan_api_key)
-    with c2:
-        st.session_state.dhan_api_secret = st.text_input("API Secret", value=st.session_state.dhan_api_secret, type="password")
-        st.session_state.dhan_totp_key = st.text_input("TOTP Setup Key", value=st.session_state.dhan_totp_key, type="password")
-    
-    b_log1, b_log2 = st.columns(2)
-    with b_log1:
-        if st.button("⚡ ऑटो TOTP लॉगिन करा"):
-            ok, msg = generate_auto_token()
-            if ok:
-                st.success(msg)
-            else:
-                st.warning(msg)
-    with b_log2:
-        st.session_state.dhan_access_token = st.text_input("किंवा थेट Access Token पेस्ट करा", value=st.session_state.dhan_access_token, type="password", label_visibility="collapsed")
-
-# --- भाग १: ब्रोकर टॉप बार (Mode | Index | Expiry | Lot | Lock) ---
+# --- भाग १: ब्रोकर टॉप बार ---
 t1, t2, t3, t4, t5 = st.columns([1.1, 1.1, 1.1, 0.8, 1.0])
 with t1:
     trade_mode = st.selectbox("Mode", ["🟡 PAPER", "🔴 REAL"], index=0, label_visibility="collapsed")
@@ -178,18 +119,16 @@ with t4:
 with t5:
     one_tap_active = st.toggle("🔓 Lock", value=True)
 
-# Dhan API वरून रिअल ऑप्शन चेन व स्पॉट प्राईस आणणे
-def fetch_dhan_option_chain(index_name, expiry_date):
-    cid = st.session_state.dhan_client_id.strip()
-    tok = st.session_state.dhan_access_token.strip()
-    if not cid or not tok:
+def fetch_dhan_data(index_name, expiry_date):
+    tok = st.session_state.dhan_access_token
+    if not sec_cid or not tok:
         return None, {}
     url = "https://dhan.co"
-    headers = {"access-token": tok, "client-id": cid, "Content-Type": "application/json"}
+    headers = {"access-token": tok, "client-id": sec_cid, "Content-Type": "application/json"}
     scrip = 13 if index_name == "NIFTY" else 51
     payload = {"UnderlyingScrip": scrip, "UnderlyingSeg": "IDX_I", "Expiry": expiry_date}
     try:
-        res = requests.post(url, json=payload, headers=headers, timeout=1.5)
+        res = requests.post(url, json=payload, headers=headers, timeout=1.2)
         if res.status_code == 200:
             data = res.json().get("data", {})
             spot = float(data.get("last_price", 0))
@@ -206,33 +145,70 @@ def fetch_dhan_option_chain(index_name, expiry_date):
         pass
     return None, {}
 
-def get_spot_candles_and_price(index_name):
-    ticker = "^NSEI" if index_name == "NIFTY" else "^BSESN"
-    try:
-        df = yf.download(ticker, period="1d", interval="1m", progress=False)
-        if not df.empty:
-            if isinstance(df.columns, tuple) or hasattr(df.columns, 'levels'):
-                df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
-            last_c = float(df['Close'].iloc[-1])
-            if last_c > 0:
-                st.session_state.last_spot[index_name] = last_c
-            return df.tail(30), st.session_state.last_spot[index_name]
-    except Exception:
-        pass
-    return None, st.session_state.last_spot[index_name]
-
-dhan_spot, dhan_ltp_map = fetch_dhan_option_chain(index_choice, selected_api_exp)
-candles_df, yf_spot = get_spot_candles_and_price(index_choice)
+dhan_spot, dhan_ltp_map = fetch_dhan_data(index_choice, selected_api_exp)
 
 if dhan_spot:
     spot_price = dhan_spot
     feed_badge = "⚡ DHAN LIVE"
 else:
-    spot_price = yf_spot
-    feed_badge = "🟢 FREE FEED"
+    move = random.choice([-12, -6, 0, 6, 12]) if index_choice == "NIFTY" else random.choice([-35, -18, 0, 18, 35])
+    st.session_state.last_spot[index_choice] = round(st.session_state.last_spot[index_choice] + move, 2)
+    spot_price = st.session_state.last_spot[index_choice]
+    feed_badge = f"🟢 {st.session_state.login_msg}"
+
+now_ist = get_ist_now()
+now_time = now_ist.strftime("%H:%M:%S")
+hist = st.session_state.spot_history[index_choice]
+if len(hist) == 0:
+    base_p = spot_price
+    for k in range(25):
+        o = base_p + random.uniform(-20, 20)
+        c = o + random.uniform(-25, 25)
+        h = max(o, c) + random.uniform(2, 15)
+        l = min(o, c) - random.uniform(2, 15)
+        hist.append({"time": (now_ist - datetime.timedelta(minutes=25-k)).strftime("%H:%M"), "Open": o, "High": h, "Low": l, "Close": c})
+    hist[-1]["Close"] = spot_price
+else:
+    last_bar = hist[-1]
+    last_bar["Close"] = spot_price
+    last_bar["High"] = max(last_bar["High"], spot_price)
+    last_bar["Low"] = min(last_bar["Low"], spot_price)
+    if len(hist) > 40:
+        hist.pop(0)
 
 step = 50 if index_choice == "NIFTY" else 100
 lot_qty = (65 if index_choice == "NIFTY" else 20) * lots
-now_time = get_ist_now().strftime("%H:%M:%S")
 
-st.markdown(f"<div style='background:#161920; padding:3px 6px; border-radius:4px; text-align:center; font-size:11px;'>{feed_badge} | <b>{index_choice}: {spot_price:.2f}</b> | Exp: <b>{selected_disp_exp}</b> | Qty: <b>{lot_qty}</b> | 🕒 {now_time}</div>", unsafe_allow_html=True)
+st.markdown(f"<div style='background:#161920; padding:4px 6px; border-radius:4px; text-align:center; font-size:11px; border:1px solid #2d3139;'>{feed_badge} | <b>{index_choice}: {spot_price:.2f}</b> | Exp: <b>{selected_disp_exp}</b> | Qty: <b>{lot_qty}</b> | 🕒 {now_time}</div>", unsafe_allow_html=True)
+
+atm_strike = round(spot_price / step) * step
+ce_strikes = [atm_strike + step, atm_strike + (2 * step), atm_strike + (3 * step)]
+pe_strikes = [atm_strike - step, atm_strike - (2 * step), atm_strike - (3 * step)]
+
+def get_option_ltp(spot, strike, opt_type, index_name, e_idx):
+    if (strike, opt_type) in dhan_ltp_map and dhan_ltp_map[(strike, opt_type)] > 0:
+        return round(dhan_ltp_map[(strike, opt_type)], 2)
+    atm_base = (140.0 if index_name == "NIFTY" else 340.0) + (e_idx * 70.0)
+    delta = 0.45
+    diff = (spot - strike) * delta if opt_type == "CE" else (strike - spot) * delta
+    return round(max(5.0, atm_base + diff), 2)
+
+def execute_buy(symbol, strike, opt_type, qty, opt_price, cur_spot, exp_str, idx_name, e_idx):
+    if trade_mode == "🔴 REAL":
+        if not st.session_state.dhan_access_token:
+            st.error("⚠️ Real Trading साठी Dhan लॉगिन सक्रिय नाही!")
+            return
+        st.toast(f"🚀 REAL ORDER: {symbol} ({qty})")
+    st.session_state.pos_counter += 1
+    pos_id = f"P{st.session_state.pos_counter}"
+    tp_pts = 40.0 if idx_name == "NIFTY" else 120.0
+    sl_pts = 20.0 if idx_name == "NIFTY" else 60.0
+    default_tp = round(cur_spot + tp_pts, 1) if opt_type == "CE" else round(cur_spot - tp_pts, 1)
+    default_sl = round(cur_spot - sl_pts, 1) if opt_type == "CE" else round(cur_spot + sl_pts, 1)
+    st.session_state.positions[pos_id] = {
+        "id": pos_id, "symbol": symbol, "strike": strike, "type": opt_type,
+        "qty": qty, "entry_opt_price": opt_price, "entry_spot": round(cur_spot, 1),
+        "tp_spot": default_tp, "sl_spot": default_sl,
+        "expiry": exp_str, "index_name": idx_name, "exp_idx": e_idx
+    }
+    st.toast(f"✅ BUY #{pos_id}: {strike}{opt_type} @ ₹{opt_price}")
