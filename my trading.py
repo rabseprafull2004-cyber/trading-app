@@ -102,7 +102,6 @@ if not st.session_state.unlocked_app:
 if not st.session_state.dhan_access_token and not st.session_state.login_msg:
     auto_login_dhan()
 
-# --- भाग १: ब्रोकर टॉप बार ---
 t1, t2, t3, t4, t5 = st.columns([1.1, 1.1, 1.1, 0.8, 1.0])
 with t1:
     trade_mode = st.selectbox("Mode", ["🟡 PAPER", "🔴 REAL"], index=0, label_visibility="collapsed")
