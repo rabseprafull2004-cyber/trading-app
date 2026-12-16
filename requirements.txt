@@ -1,3 +1,6 @@
 streamlit 
 yfinance
-streamlit-autorefresh
+streamlit-autorefresh 
+requests
+plotly
+pyotp
