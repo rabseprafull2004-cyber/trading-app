@@ -1,41 +1,62 @@
 import streamlit as st
 import datetime
+import requests
+import pyotp
 import yfinance as yf
+import plotly.graph_objects as go
 from streamlit_autorefresh import st_autorefresh
 
-# मोबाईल स्क्रीनसाठी पेज सेटअप
-st.set_page_config(page_title="Live OTM Scalper", layout="centered")
+# मोबाईल व लॅपटॉपसाठी वाईड ब्रोकर लेआउट
+st.set_page_config(page_title="Dhan Pro Scalper", layout="wide")
 
-# दर 2 सेकंदांनी स्क्रीन आपोआप रिफ्रेश करणे
-st_autorefresh(interval=2000, key="live_market_refresh")
+# दर 2 सेकंदांनी रिअल-टाइम रिफ्रेश
+st_autorefresh(interval=2000, key="dhan_pro_refresh")
 
-# CSS: वरची पट्टी न हलण्यासाठी आणि बटणे सुटसुटीत दिसण्यासाठी
+# भारतीय प्रमाणवेळ (IST = UTC + 5:30)
+def get_ist_now():
+    return datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=5, minutes=30)
+
+# ब्रोकर टर्मिनल CSS (Zero-Scroll + Mobile Horizontal Lock)
 st.markdown("""
     <style>
-    .fixed-header {
-        position: sticky;
-        top: 0;
-        background-color: #0e1117;
-        z-index: 999;
-        padding: 10px 0px;
-        border-bottom: 2px solid #262730;
+    .block-container {
+        padding-top: 0.25rem !important;
+        padding-bottom: 0.25rem !important;
+        padding-left: 0.35rem !important;
+        padding-right: 0.35rem !important;
+    }
+    header, footer {visibility: hidden; height: 0px;}
+    div[data-testid="stVerticalBlock"] > div {
+        gap: 0.18rem !important;
+    }
+    div[data-testid="stHorizontalBlock"] {
+        flex-direction: row !important;
+        flex-wrap: nowrap !important;
+        gap: 0.2rem !important;
+    }
+    div[data-testid="column"] {
+        min-width: 0px !important;
+        flex: 1 1 0px !important;
     }
     .stButton>button {
         width: 100%;
-        height: 48px;
-        font-size: 14px;
+        height: 30px !important;
+        padding: 0px 2px !important;
+        font-size: 11px !important;
         font-weight: bold;
-        border-radius: 8px;
+        border-radius: 4px;
+    }
+    p, label {
+        margin-bottom: 0px !important;
+        font-size: 11px !important;
     }
     </style>
 """, unsafe_allow_html=True)
 
-# वारानुसार डिफॉल्ट इंडेक्स ठरवणे (Wed=2, Thu=3 -> SENSEX, बाकी दिवस -> NIFTY)
-today = datetime.date.today()
-today_weekday = today.weekday()
-default_index = 1 if today_weekday in [2, 3] else 0
+ist_now = get_ist_now()
+today = ist_now.date()
+default_index = 1 if today.weekday() in [2, 3] else 0
 
-# येणाऱ्या 3 एक्सपायरी तारखा काढणे (Nifty = मंगळवार, Sensex = गुरुवार)
 def get_upcoming_expiries(index_name):
     target_day = 1 if index_name == "NIFTY" else 3
     days_ahead = target_day - today.weekday()
@@ -43,196 +64,175 @@ def get_upcoming_expiries(index_name):
         days_ahead += 7
     first_exp = today + datetime.timedelta(days=days_ahead)
     expiries = [first_exp + datetime.timedelta(weeks=i) for i in range(3)]
-    return [exp.strftime("%d %b %Y (%a)") for exp in expiries]
+    return [exp.strftime("%Y-%m-%d") for exp in expiries]
 
-# Session State: चालू पोझिशन्स, बंद केलेले ट्रेड (History) आणि रोजचा P&L
+# Session State आणि Streamlit Secrets मधून सुरक्षित क्रेडेन्शियल्स घेणे
 if 'positions' not in st.session_state:
-    st.session_state.positions = []
+    st.session_state.positions = {}
 if 'trade_history' not in st.session_state:
     st.session_state.trade_history = []
 if 'realized_pnl' not in st.session_state:
     st.session_state.realized_pnl = 0.0
 if 'last_spot' not in st.session_state:
-    st.session_state.last_spot = {"NIFTY": 25900.0, "SENSEX": 85200.0}
+    st.session_state.last_spot = {"NIFTY": 25700.0, "SENSEX": 83750.0}
+if 'pos_counter' not in st.session_state:
+    st.session_state.pos_counter = 0
 
-# लाइव्ह स्पॉट प्राईस आणणे
-def get_live_spot(index_name):
-    ticker = "^NSEI" if index_name == "NIFTY" else "^BSESN"
+# Secrets मधून माहिती लोड करणे (असल्यास)
+sec_cid = st.secrets.get("DHAN_CLIENT_ID", "") if hasattr(st, "secrets") else ""
+sec_key = st.secrets.get("DHAN_API_KEY", "") if hasattr(st, "secrets") else ""
+sec_secret = st.secrets.get("DHAN_API_SECRET", "") if hasattr(st, "secrets") else ""
+sec_totp = st.secrets.get("DHAN_TOTP_KEY", "") if hasattr(st, "secrets") else ""
+sec_pin = st.secrets.get("APP_PIN", "1234") if hasattr(st, "secrets") else "1234"
+
+if 'dhan_client_id' not in st.session_state:
+    st.session_state.dhan_client_id = sec_cid
+if 'dhan_api_key' not in st.session_state:
+    st.session_state.dhan_api_key = sec_key
+if 'dhan_api_secret' not in st.session_state:
+    st.session_state.dhan_api_secret = sec_secret
+if 'dhan_totp_key' not in st.session_state:
+    st.session_state.dhan_totp_key = sec_totp
+if 'dhan_access_token' not in st.session_state:
+    st.session_state.dhan_access_token = ""
+if 'unlocked_app' not in st.session_state:
+    st.session_state.unlocked_app = False
+
+# --- सुरक्षा लॉक (App PIN Protection) ---
+if not st.session_state.unlocked_app:
+    st.markdown("<div style='text-align:center; padding-top:20px;'><h4>🔐 सुरक्षित ट्रेडिंग टर्मिनल</h4></div>", unsafe_allow_html=True)
+    pin_col1, pin_col2, pin_col3 = st.columns([1, 2, 1])
+    with pin_col2:
+        entered_pin = st.text_input("तुमचा ४ अंकी PIN टाका (डिफॉल्ट: 1234)", type="password")
+        if st.button("🔓 टर्मिनल उघडा"):
+            if entered_pin == str(sec_pin):
+                st.session_state.unlocked_app = True
+                st.rerun()
+            else:
+                st.error("❌ चुकीचा PIN!")
+    st.stop()
+
+# ऑटो-TOTP लॉगिन फंक्शन (रोज वेबसाइटवर न जाता एका क्लिकवर Access Token जनरेट करणे)
+def generate_auto_token():
+    cid = st.session_state.dhan_client_id.strip()
+    akey = st.session_state.dhan_api_key.strip()
+    asec = st.session_state.dhan_api_secret.strip()
+    tkey = st.session_state.dhan_totp_key.strip().replace(" ", "")
+    
+    if not (cid and akey and asec and tkey):
+        return False, "सर्व ४ Dhan API तपशील भरा!"
     try:
-        data = yf.Ticker(ticker).fast_info
-        price = float(data['lastPrice'])
-        if price > 0:
-            st.session_state.last_spot[index_name] = price
-            return price
+        totp_code = pyotp.TOTP(tkey).now()
+        url = "https://dhan.co"
+        params = {
+            "dhanClientId": cid,
+            "pin": str(sec_pin),
+            "totp": totp_code
+        }
+        headers = {"app_id": akey, "app_secret": asec}
+        res = requests.post(url, params=params, headers=headers, timeout=5)
+        data = res.json()
+        if "accessToken" in data:
+            st.session_state.dhan_access_token = data["accessToken"]
+            return True, f"✅ ऑटो-लॉगिन यशस्वी! (TOTP: {totp_code})"
+        else:
+            return False, f"Dhan प्रतिसाद: {data}"
+    except Exception as e:
+        return False, f"त्रुटी: {e}"
+
+# --- Dhan API सेटिंग्ज आणि वन-क्लिक ऑटो-लॉगिन पॅनल ---
+with st.expander("⚙️ Dhan API व Auto-TOTP लॉगिन सेटिंग्ज", expanded=False):
+    c1, c2 = st.columns(2)
+    with c1:
+        st.session_state.dhan_client_id = st.text_input("Client ID", value=st.session_state.dhan_client_id)
+        st.session_state.dhan_api_key = st.text_input("API Key", value=st.session_state.dhan_api_key)
+    with c2:
+        st.session_state.dhan_api_secret = st.text_input("API Secret", value=st.session_state.dhan_api_secret, type="password")
+        st.session_state.dhan_totp_key = st.text_input("TOTP Setup Key", value=st.session_state.dhan_totp_key, type="password")
+    
+    b_log1, b_log2 = st.columns(2)
+    with b_log1:
+        if st.button("⚡ ऑटो TOTP लॉगिन करा"):
+            ok, msg = generate_auto_token()
+            if ok:
+                st.success(msg)
+            else:
+                st.warning(msg)
+    with b_log2:
+        st.session_state.dhan_access_token = st.text_input("किंवा थेट Access Token पेस्ट करा", value=st.session_state.dhan_access_token, type="password", label_visibility="collapsed")
+
+# --- भाग १: ब्रोकर टॉप बार (Mode | Index | Expiry | Lot | Lock) ---
+t1, t2, t3, t4, t5 = st.columns([1.1, 1.1, 1.1, 0.8, 1.0])
+with t1:
+    trade_mode = st.selectbox("Mode", ["🟡 PAPER", "🔴 REAL"], index=0, label_visibility="collapsed")
+with t2:
+    index_choice = st.selectbox("Idx", ["NIFTY", "SENSEX"], index=default_index, label_visibility="collapsed")
+with t3:
+    raw_expiries = get_upcoming_expiries(index_choice)
+    display_expiries = [datetime.datetime.strptime(d, "%Y-%m-%d").strftime("%d %b") for d in raw_expiries]
+    selected_disp_exp = st.selectbox("Exp", display_expiries, index=0, label_visibility="collapsed")
+    exp_idx = display_expiries.index(selected_disp_exp)
+    selected_api_exp = raw_expiries[exp_idx]
+with t4:
+    lots = st.number_input("Lot", min_value=1, max_value=50, value=1, step=1, label_visibility="collapsed")
+with t5:
+    one_tap_active = st.toggle("🔓 Lock", value=True)
+
+# Dhan API वरून रिअल ऑप्शन चेन व स्पॉट प्राईस आणणे
+def fetch_dhan_option_chain(index_name, expiry_date):
+    cid = st.session_state.dhan_client_id.strip()
+    tok = st.session_state.dhan_access_token.strip()
+    if not cid or not tok:
+        return None, {}
+    url = "https://dhan.co"
+    headers = {"access-token": tok, "client-id": cid, "Content-Type": "application/json"}
+    scrip = 13 if index_name == "NIFTY" else 51
+    payload = {"UnderlyingScrip": scrip, "UnderlyingSeg": "IDX_I", "Expiry": expiry_date}
+    try:
+        res = requests.post(url, json=payload, headers=headers, timeout=1.5)
+        if res.status_code == 200:
+            data = res.json().get("data", {})
+            spot = float(data.get("last_price", 0))
+            oc = data.get("oc", {})
+            ltp_map = {}
+            for strike_str, sides in oc.items():
+                stk = int(float(strike_str))
+                ltp_map[(stk, "CE")] = float(sides.get("ce", {}).get("last_price", 0))
+                ltp_map[(stk, "PE")] = float(sides.get("pe", {}).get("last_price", 0))
+            if spot > 0:
+                st.session_state.last_spot[index_name] = spot
+                return spot, ltp_map
     except Exception:
         pass
-    return st.session_state.last_spot[index_name]
+    return None, {}
 
-# --- भाग १: न हलणारी सेटिंग पट्टी (Fixed Top Settings) ---
-st.markdown('<div class="fixed-header">', unsafe_allow_html=True)
-st.subheader("⚡ लाइव्ह पेपर ट्रेडिंग (2s Auto)")
+def get_spot_candles_and_price(index_name):
+    ticker = "^NSEI" if index_name == "NIFTY" else "^BSESN"
+    try:
+        df = yf.download(ticker, period="1d", interval="1m", progress=False)
+        if not df.empty:
+            if isinstance(df.columns, tuple) or hasattr(df.columns, 'levels'):
+                df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
+            last_c = float(df['Close'].iloc[-1])
+            if last_c > 0:
+                st.session_state.last_spot[index_name] = last_c
+            return df.tail(30), st.session_state.last_spot[index_name]
+    except Exception:
+        pass
+    return None, st.session_state.last_spot[index_name]
 
-col_set1, col_set2 = st.columns(2)
-with col_set1:
-    index_choice = st.selectbox("इंडेक्स (Fixed)", ["NIFTY", "SENSEX"], index=default_index)
-with col_set2:
-    lots = st.number_input("लॉट साईज (Fixed)", min_value=1, max_value=50, value=1, step=1)
+dhan_spot, dhan_ltp_map = fetch_dhan_option_chain(index_choice, selected_api_exp)
+candles_df, yf_spot = get_spot_candles_and_price(index_choice)
 
-expiry_list = get_upcoming_expiries(index_choice)
-selected_expiry = st.selectbox("एक्सपायरी निवडा (Fixed)", expiry_list, index=0)
-
-one_tap_active = st.toggle("🔓 One-Tap Order अनलॉक करा (ऑर्डरसाठी चालू ठेवा)", value=False)
-st.markdown('</div>', unsafe_allow_html=True)
-
-# --- भाग २: लाइव्ह प्राईस आणि OTM स्ट्राइक्स ---
-spot_price = get_live_spot(index_choice)
-
-if index_choice == "NIFTY":
-    step = 50
-    lot_qty = 65 * lots
+if dhan_spot:
+    spot_price = dhan_spot
+    feed_badge = "⚡ DHAN LIVE"
 else:
-    step = 100
-    lot_qty = 20 * lots
+    spot_price = yf_spot
+    feed_badge = "🟢 FREE FEED"
 
-atm_strike = round(spot_price / step) * step
-ce_strikes = [atm_strike + step, atm_strike + (2 * step), atm_strike + (3 * step)]
-pe_strikes = [atm_strike - step, atm_strike - (2 * step), atm_strike - (3 * step)]
+step = 50 if index_choice == "NIFTY" else 100
+lot_qty = (65 if index_choice == "NIFTY" else 20) * lots
+now_time = get_ist_now().strftime("%H:%M:%S")
 
-now_time = datetime.datetime.now().strftime("%H:%M:%S")
-short_exp = selected_expiry.split(" (")[0]
-st.info(f"🟢 **LIVE ({now_time})** | **{index_choice}:** {spot_price:.2f} | **Exp:** {short_exp} | **Qty:** {lot_qty}")
-
-if not one_tap_active:
-    st.warning("🔒 ऑर्डर लॉक आहे. ट्रेडिंग करण्यासाठी वरचा 'One-Tap Order' स्विच चालू करा.")
-
-def get_estimated_ltp(spot, strike, opt_type, index_name, exp_idx):
-    base = (120.0 if index_name == "NIFTY" else 320.0) + (exp_idx * 65.0)
-    dist = abs(strike - spot)
-    decay = dist * (0.35 if index_name == "NIFTY" else 0.40)
-    return round(max(5.0, base - decay), 2)
-
-exp_idx = expiry_list.index(selected_expiry)
-
-# ऑर्डर घेण्याचे आणि बंद करण्याचे फंक्शन्स (रोजचा P&L मोजण्यासाठी)
-def handle_buy(symbol, strike, opt_type, qty, price, exp_str, idx_name, e_idx):
-    st.session_state.positions.append({
-        "symbol": symbol,
-        "strike": strike,
-        "type": opt_type,
-        "qty": qty,
-        "entry_price": price,
-        "expiry": exp_str,
-        "index_name": idx_name,
-        "exp_idx": e_idx,
-        "time": datetime.datetime.now().strftime("%H:%M:%S")
-    })
-    st.toast(f"✅ BUY ऑर्डर लागली: {symbol} @ ₹{price}")
-
-def handle_exit_single(symbol, exit_price):
-    remaining = []
-    closed_any = False
-    for pos in st.session_state.positions:
-        if pos["symbol"] == symbol:
-            pnl = (exit_price - pos["entry_price"]) * pos["qty"]
-            st.session_state.realized_pnl += pnl
-            st.session_state.trade_history.append({
-                "symbol": pos["symbol"],
-                "qty": pos["qty"],
-                "buy": pos["entry_price"],
-                "sell": exit_price,
-                "pnl": pnl,
-                "exit_time": datetime.datetime.now().strftime("%H:%M:%S")
-            })
-            closed_any = True
-        else:
-            remaining.append(pos)
-    st.session_state.positions = remaining
-    if closed_any:
-        st.toast(f"🛑 पोझिशन बंद (Exit): {symbol} @ ₹{exit_price}")
-    else:
-        st.toast(f"⚠️ {symbol} ची कोणतीही Buy पोझिशन सुरू नाही!")
-
-# --- भाग ३: पहिले 3 CALL (CE) OTM ऑप्शन्स ---
-st.markdown(f"### 🟢 CALL (CE) - पहिले ३ OTM ({short_exp})")
-for strike in ce_strikes:
-    ltp = get_estimated_ltp(spot_price, strike, "CE", index_choice, exp_idx)
-    symbol = f"{index_choice} [{short_exp}] {strike} CE"
-    
-    c1, c2, c3 = st.columns([2, 1, 1])
-    with c1:
-        st.markdown(f"**{strike} CE**<br>Est. LTP: **₹{ltp}**", unsafe_allow_html=True)
-    with c2:
-        if st.button("🟢 BUY", key=f"buy_ce_{strike}_{short_exp}", disabled=not one_tap_active):
-            handle_buy(symbol, strike, "CE", lot_qty, ltp, short_exp, index_choice, exp_idx)
-    with c3:
-        if st.button("🔴 SELL", key=f"sell_ce_{strike}_{short_exp}", disabled=not one_tap_active):
-            handle_exit_single(symbol, ltp)
-
-st.divider()
-
-# --- भाग ४: पहिले 3 PUT (PE) OTM ऑप्शन्स ---
-st.markdown(f"### 🔴 PUT (PE) - पहिले ३ OTM ({short_exp})")
-for strike in pe_strikes:
-    ltp = get_estimated_ltp(spot_price, strike, "PE", index_choice, exp_idx)
-    symbol = f"{index_choice} [{short_exp}] {strike} PE"
-    
-    p1, p2, p3 = st.columns([2, 1, 1])
-    with p1:
-        st.markdown(f"**{strike} PE**<br>Est. LTP: **₹{ltp}**", unsafe_allow_html=True)
-    with p2:
-        if st.button("🟢 BUY", key=f"buy_pe_{strike}_{short_exp}", disabled=not one_tap_active):
-            handle_buy(symbol, strike, "PE", lot_qty, ltp, short_exp, index_choice, exp_idx)
-    with p3:
-        if st.button("🔴 SELL", key=f"sell_pe_{strike}_{short_exp}", disabled=not one_tap_active):
-            handle_exit_single(symbol, ltp)
-
-st.divider()
-
-# --- भाग ५: चालू पोझिशन्स आणि One-Tap Exit ---
-st.write("### 💼 चालू पोझिशन्स (Open Positions)")
-
-unrealized_pnl = 0.0
-if len(st.session_state.positions) > 0:
-    for pos in st.session_state.positions:
-        curr_spot = get_live_spot(pos["index_name"])
-        curr_ltp = get_estimated_ltp(curr_spot, pos["strike"], pos["type"], pos["index_name"], pos["exp_idx"])
-        pnl = (curr_ltp - pos["entry_price"]) * pos["qty"]
-        unrealized_pnl += pnl
-        st.write(f"**[BUY] {pos['symbol']}** | Qty: {pos['qty']} | Entry: ₹{pos['entry_price']} | LTP: ₹{curr_ltp} | P&L: **₹{pnl:.2f}**")
-        
-    if st.button("🚨 EXIT ALL (सर्व पोझिशन्स बंद करा)", type="primary"):
-        for pos in st.session_state.positions:
-            curr_spot = get_live_spot(pos["index_name"])
-            exit_ltp = get_estimated_ltp(curr_spot, pos["strike"], pos["type"], pos["index_name"], pos["exp_idx"])
-            pnl = (exit_ltp - pos["entry_price"]) * pos["qty"]
-            st.session_state.realized_pnl += pnl
-            st.session_state.trade_history.append({
-                "symbol": pos["symbol"],
-                "qty": pos["qty"],
-                "buy": pos["entry_price"],
-                "sell": exit_ltp,
-                "pnl": pnl,
-                "exit_time": datetime.datetime.now().strftime("%H:%M:%S")
-            })
-        st.session_state.positions = []
-        st.warning("सर्व पोझिशन्स एका क्लिकवर बंद केल्या गेल्या आहेत!")
-        st.rerun()
-else:
-    st.caption("सध्या कोणतीही चालू पोझिशन नाही.")
-
-st.divider()
-
-# --- भाग ६: आजचा एकूण नफा-तोटा (Today's Daily P&L Summary) ---
-st.write("### 📊 आजचा एकूण हिशोब (Today's Total P&L)")
-todays_total_pnl = st.session_state.realized_pnl + unrealized_pnl
-
-col_pnl1, col_pnl2, col_pnl3 = st.columns(3)
-col_pnl1.metric("बंद ट्रेड (Realized)", f"₹{st.session_state.realized_pnl:.2f}")
-col_pnl2.metric("चालू ट्रेड (Unrealized)", f"₹{unrealized_pnl:.2f}")
-col_pnl3.metric("आजचा एकूण P&L", f"₹{todays_total_pnl:.2f}")
-
-# दिवसभरातील पूर्ण झालेल्या ट्रेड्सची यादी
-if len(st.session_state.trade_history) > 0:
-    with st.expander(f"📜 आजचे पूर्ण झालेले ट्रेड पहा ({len(st.session_state.trade_history)})"):
-        for t in reversed(st.session_state.trade_history):
-            st.write(f"🕒 {t['exit_time']} | **{t['symbol']}** (Qty: {t['qty']}) | Buy: ₹{t['buy']} -> Sell: ₹{t['sell']} | P&L: **₹{t['pnl']:.2f}**")
+st.markdown(f"<div style='background:#161920; padding:3px 6px; border-radius:4px; text-align:center; font-size:11px;'>{feed_badge} | <b>{index_choice}: {spot_price:.2f}</b> | Exp: <b>{selected_disp_exp}</b> | Qty: <b>{lot_qty}</b> | 🕒 {now_time}</div>", unsafe_allow_html=True)
