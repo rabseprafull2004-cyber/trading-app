@@ -4,7 +4,6 @@ import random
 import requests
 import pyotp
 import pandas as pd
-import plotly.graph_objects as go
 from streamlit_autorefresh import st_autorefresh
 
 st.set_page_config(page_title="Dhan Pro Scalper", layout="wide", initial_sidebar_state="collapsed")
@@ -102,6 +101,7 @@ if not st.session_state.unlocked_app:
 if not st.session_state.dhan_access_token and not st.session_state.login_msg:
     auto_login_dhan()
 
+# --- भाग १: ब्रोकर टॉप बार ---
 t1, t2, t3, t4, t5 = st.columns([1.1, 1.1, 1.1, 0.8, 1.0])
 with t1:
     trade_mode = st.selectbox("Mode", ["🟡 PAPER", "🔴 REAL"], index=0, label_visibility="collapsed")
@@ -158,22 +158,9 @@ else:
 now_ist = get_ist_now()
 now_time = now_ist.strftime("%H:%M:%S")
 hist = st.session_state.spot_history[index_choice]
-if len(hist) == 0:
-    base_p = spot_price
-    for k in range(25):
-        o = base_p + random.uniform(-20, 20)
-        c = o + random.uniform(-25, 25)
-        h = max(o, c) + random.uniform(2, 15)
-        l = min(o, c) - random.uniform(2, 15)
-        hist.append({"time": (now_ist - datetime.timedelta(minutes=25-k)).strftime("%H:%M"), "Open": o, "High": h, "Low": l, "Close": c})
-    hist[-1]["Close"] = spot_price
-else:
-    last_bar = hist[-1]
-    last_bar["Close"] = spot_price
-    last_bar["High"] = max(last_bar["High"], spot_price)
-    last_bar["Low"] = min(last_bar["Low"], spot_price)
-    if len(hist) > 40:
-        hist.pop(0)
+hist.append({"Time": now_time, "Spot": spot_price})
+if len(hist) > 40:
+    hist.pop(0)
 
 step = 50 if index_choice == "NIFTY" else 100
 lot_qty = (65 if index_choice == "NIFTY" else 20) * lots
@@ -211,3 +198,14 @@ def execute_buy(symbol, strike, opt_type, qty, opt_price, cur_spot, exp_str, idx
         "expiry": exp_str, "index_name": idx_name, "exp_idx": e_idx
     }
     st.toast(f"✅ BUY #{pos_id}: {strike}{opt_type} @ ₹{opt_price}")
+
+def execute_exit_by_id(pos_id, exit_opt_price, reason="Manual Exit"):
+    if pos_id in st.session_state.positions:
+        pos = st.session_state.positions.pop(pos_id)
+        pnl = (exit_opt_price - pos["entry_opt_price"]) * pos["qty"]
+        st.session_state.realized_pnl += pnl
+        st.session_state.trade_history.append({
+            "symbol": f"#{pos_id} {pos['symbol']} ({reason})", "qty": pos["qty"],
+            "buy": pos["entry_opt_price"], "sell": exit_opt_price, "pnl": pnl,
+            "exit_time": get_ist_now().strftime("%H:%M:%S")
+        })
